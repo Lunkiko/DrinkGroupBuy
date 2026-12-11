@@ -9,12 +9,25 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const net = require("node:net");
 const path = require("node:path");
 
 const repoRoot = path.join(__dirname, "..");
 
+// 讓作業系統挑一個空的埠號。用亂數挑會撞到已被占用的埠（EADDRINUSE），這個測試就時好時壞。
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
 async function withBackend(extraEnv, work) {
-  const port = 39600 + (process.pid % 300) + Math.floor(Math.random() * 90);
+  const port = await findFreePort();
   const env = {
     ...process.env,
     PORT: String(port),
@@ -28,6 +41,7 @@ async function withBackend(extraEnv, work) {
     ...extraEnv,
   };
   const child = spawn(process.execPath, ["backend/server.js"], { cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
   let output = "";
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { output += chunk; });
@@ -44,6 +58,7 @@ async function withBackend(extraEnv, work) {
     return await work({ base: `http://127.0.0.1:${port}`, getOutput: () => output });
   } finally {
     child.kill();
+    await exited;
   }
 }
 

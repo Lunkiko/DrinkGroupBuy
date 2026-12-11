@@ -28,6 +28,8 @@ async function main() {
     authorizationRequestRepository: createPaymentAuthorizationRequestRepository(runtime),
     authorizationConfirmRepository: createPaymentAuthorizationConfirmRepository(runtime),
     env: {},
+    // 固定亂數，讓每位模擬顧客都接受原價。否則沒成團時，不接受原價的人授權會被取消，下面的請款檢查時好時壞。
+    random: () => 0.5,
     config: {
       enabled: true, intervalMs: 60_000, maxOpenActivities: 1, customerPoolSize: 6,
       openProbability: 1, joinProbability: 1, joinScope: "simulated",
