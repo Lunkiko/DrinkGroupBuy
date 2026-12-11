@@ -1,0 +1,810 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useFocusEffect } from "@react-navigation/native";
+import Constants from "expo-constants";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { ActivityFilterPanel } from "../components/ActivityFilterPanel";
+import { Card } from "../components/Card";
+import { MapFilterGlyph, MapStoreProgress } from "../components/MapOverlayParts";
+import { Notice } from "../components/Notice";
+import { PrimaryButton } from "../components/PrimaryButton";
+import { useActivityMapFilters } from "../hooks/useActivityMapFilters";
+import { useDevLocationConfig } from "../hooks/useDevLocationConfig";
+import { mapCenter, mapDefaults, markerLabelSettleMs } from "../mock/mapConfig";
+import { maxFontSizeMultiplier, radii, sizes, spacing, typeScale } from "../theme/tokens";
+import { reportAppliedDevLocation } from "../utils/devLocationControl";
+import { buildStoreMapStores, getStoreMapDestination } from "../utils/groupBuyActivityStores";
+import { useTheme, useThemedStyles } from "../theme/ThemeContext";
+import { DARK_MAP_STYLE, LIGHT_MAP_STYLE } from "../theme/mapStyles";
+
+// 顧客位置與招募中門市標記由程式繪製，無需圖片資源。
+const PIN_WIDTH = 27;
+const PIN_HEIGHT = 38;
+const CUP_PIN_WIDTH = 28;
+const CUP_PIN_HEIGHT = 40;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+export function LiveMapScreen({ navigation, appState, selectedAuthUserId }) {
+  const styles = useThemedStyles(makeStyles);
+  const { colors, isDark } = useTheme();
+  const mapElementRef = useRef(null);
+  const lastReportSignatureRef = useRef("");
+  // 取得實際 GPS 定位後設為 true。每次頁籤重新取得焦點時都會執行此副作用。
+  // 等待下一次定位期間會保留上次已知位置，避免跳回固定的備用座標。
+  const hasRealFixRef = useRef(false);
+  const mapInstanceRef = useRef(null);
+  const googleMapsRef = useRef(null);
+  const markersRef = useRef([]);
+  const markersByStoreIdRef = useRef(new Map());
+  // 門市名稱標籤是否因地圖移動而隱藏，見 setStoreLabelsHidden。
+  const labelsHiddenRef = useRef(false);
+  const labelSettleTimerRef = useRef(null);
+  const [selectedStoreId, setSelectedStoreId] = useState(null);
+  const [mapError, setMapError] = useState("");
+  const [mapReady, setMapReady] = useState(false);
+  const [locationPermission, setLocationPermission] = useState("not_required");
+  const [userPosition, setUserPosition] = useState({
+    latitude: mapCenter.latitude,
+    longitude: mapCenter.longitude
+  });
+  const { config, enabled: devControlEnabled } = useDevLocationConfig(selectedAuthUserId);
+
+  const mapStores = useMemo(
+    () => buildStoreMapStores(appState?.stores, appState?.groupBuyActivities),
+    [appState?.stores, appState?.groupBuyActivities]
+  );
+  const {
+    filters,
+    visibleMapStores,
+    visibleStoreIds,
+    filterPanelVisible,
+    openFilterPanel,
+    closeFilterPanel,
+    applyFilters
+  } = useActivityMapFilters(mapStores, userPosition);
+
+  const selectedStore = mapStores.find((store) => store.id === selectedStoreId);
+  const apiKey = (process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY
+    || Constants.expoConfig?.extra?.googleMapsWebApiKey
+    || Constants.manifest2?.extra?.expoClient?.extra?.googleMapsWebApiKey
+    || "").trim();
+  const userMapCenter = useMemo(() => ({
+    lat: userPosition.latitude,
+    lng: userPosition.longitude
+  }), [userPosition.latitude, userPosition.longitude]);
+  const hasRealLocation = config.locationMode === "live" && locationPermission === "granted";
+  const locationName = hasRealLocation ? "瀏覽器即時位置" : config.fixedLocation.name;
+
+  useEffect(() => {
+    if (selectedStoreId && !visibleStoreIds.has(selectedStoreId)) {
+      setSelectedStoreId(null);
+    }
+  }, [visibleStoreIds, selectedStoreId]);
+
+  // 使用 useFocusEffect。react-navigation 會讓所有頁籤維持掛載，普通 useEffect 一旦啟動瀏覽器定位監聽，即使頁籤切到背景也會一直運作。
+  // 這裡在取得焦點時重新設定，每次失去焦點便停止監聽，與原生版的修正一致。
+  useFocusEffect(
+    useCallback(() => {
+    const fallbackPosition = {
+      latitude: config.fixedLocation.latitude,
+      longitude: config.fixedLocation.longitude
+    };
+    let watchId = null;
+
+    const reportApplied = (permission) => {
+      if (!devControlEnabled || !selectedAuthUserId) return;
+      const signature = `${selectedAuthUserId}:${config.version}:${permission}`;
+      if (lastReportSignatureRef.current === signature) return;
+      lastReportSignatureRef.current = signature;
+      reportAppliedDevLocation({
+        userId: selectedAuthUserId,
+        config,
+        locationPermission: permission
+      }).catch(() => {});
+    };
+
+    if (config.locationMode !== "live" || !hasRealFixRef.current) {
+      hasRealFixRef.current = false;
+      setUserPosition(fallbackPosition);
+    }
+    if (config.locationMode !== "live") {
+      setLocationPermission("not_required");
+      reportApplied("not_required");
+      return undefined;
+    }
+    if (!navigator.geolocation) {
+      setLocationPermission("unavailable");
+      reportApplied("unavailable");
+      return undefined;
+    }
+
+    setLocationPermission((current) => (current === "granted" ? current : "requesting"));
+    watchId = navigator.geolocation.watchPosition(
+      (position) => {
+        setUserPosition({ latitude: position.coords.latitude, longitude: position.coords.longitude });
+        hasRealFixRef.current = true;
+        setLocationPermission("granted");
+        reportApplied("granted");
+      },
+      (error) => {
+        const permission = error.code === 1 ? "denied" : "error";
+        hasRealFixRef.current = false;
+        setUserPosition(fallbackPosition);
+        setLocationPermission(permission);
+        reportApplied(permission);
+      },
+      { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+    }, [
+      config.fixedLocation.latitude,
+      config.fixedLocation.longitude,
+      config.locationMode,
+      config.version,
+      devControlEnabled,
+      selectedAuthUserId
+    ])
+  );
+
+  // 手機版在地圖移動時會隱藏門市名稱，等靜止後再顯示，因為標籤是依投影座標放置的 View，可能落在圖釘後面。
+  // 網頁標籤位於地圖內部，本來能精確跟著移動，但此預覽用來呈現手機版，因此採用相同行為。
+  const setStoreLabelsHidden = (hidden) => {
+    labelsHiddenRef.current = hidden;
+    markersByStoreIdRef.current.forEach((marker) => marker.setLabelHidden(hidden));
+  };
+
+  // 每次視角變動時隱藏，靜止達 markerLabelSettleMs 後再顯示，與手機版相同。
+  // 地圖的 `idle` 事件可能延遲或未觸發（例如無法載入圖磚），如果只依賴它，標籤可能會一直隱藏。
+  const hideStoreLabelsWhileMoving = () => {
+    setStoreLabelsHidden(true);
+    clearTimeout(labelSettleTimerRef.current);
+    labelSettleTimerRef.current = setTimeout(() => setStoreLabelsHidden(false), markerLabelSettleMs);
+  };
+
+  useEffect(() => {
+    if (!apiKey || !mapElementRef.current) {
+      setMapReady(false);
+      setMapError("尚未設定 Web Google Maps API key。");
+      return undefined;
+    }
+
+    let active = true;
+    setMapReady(false);
+    setMapError("");
+
+    loadGoogleMaps(apiKey)
+      .then((googleMaps) => {
+        if (!active || !mapElementRef.current) return;
+
+        const map = new googleMaps.Map(mapElementRef.current, {
+          center: userMapCenter,
+          zoom: mapDefaults.zoom,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: false,
+          panControl: false,
+          rotateControl: false,
+          scaleControl: false,
+          cameraControl: false,
+          clickableIcons: false,
+          gestureHandling: "greedy",
+          scrollwheel: true,
+          // 手機版只支援雙指縮放和點兩下，沒有縮放按鈕，網頁預覽比照此設計。網頁可使用滑鼠滾輪或 Ctrl 加滾輪縮放。
+          zoomControl: false
+        });
+
+        googleMapsRef.current = googleMaps;
+        mapInstanceRef.current = map;
+        map.addListener("click", () => {
+          setSelectedStoreId(null);
+        });
+        map.addListener("bounds_changed", hideStoreLabelsWhileMoving);
+        map.addListener("idle", () => {
+          clearTimeout(labelSettleTimerRef.current);
+          setStoreLabelsHidden(false);
+        });
+        googleMaps.event.trigger(map, "resize");
+        map.setCenter(userMapCenter);
+        if (active) setMapReady(true);
+      })
+      .catch((error) => {
+        console.error("Google Maps load failed:", error);
+        if (active) {
+          setMapReady(false);
+          setMapError(`Google Maps 載入失敗：${error?.message ?? "請確認 Maps JavaScript API、Billing 與網站金鑰限制。"}`);
+        }
+      });
+
+    return () => {
+      active = false;
+      clearTimeout(labelSettleTimerRef.current);
+      markersRef.current.forEach((marker) => marker.setMap(null));
+      markersRef.current = [];
+      markersByStoreIdRef.current.clear();
+      mapInstanceRef.current = null;
+      googleMapsRef.current = null;
+    };
+  }, [apiKey]);
+
+  // 夜間地圖樣式跟隨 App 主題，即使地圖已經在畫面上也會更新。
+  useEffect(() => {
+    if (!mapReady || !mapInstanceRef.current) return;
+    mapInstanceRef.current.setOptions({ styles: isDark ? DARK_MAP_STYLE : LIGHT_MAP_STYLE });
+  }, [mapReady, isDark]);
+
+  const recenterOnUser = () => {
+    mapInstanceRef.current?.panTo(userMapCenter);
+  };
+
+  useEffect(() => {
+    if (!mapReady || !mapInstanceRef.current) return;
+    recenterOnUser();
+  }, [mapReady, userMapCenter]);
+
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const googleMaps = googleMapsRef.current;
+    if (!mapReady || !map || !googleMaps) return undefined;
+
+    markersRef.current.forEach((marker) => marker.setMap(null));
+    markersByStoreIdRef.current.clear();
+    const nextMarkers = [];
+
+    // 顧客位置以小圓點呈現，不持續顯示名稱標籤。
+    const userMarker = createUserLocationOverlayMarker({
+      colors,
+      googleMaps,
+      map,
+      position: userMapCenter,
+      title: locationName
+    });
+    nextMarkers.push(userMarker);
+
+    visibleMapStores.forEach((store) => {
+      const marker = createStoreOverlayMarker({
+        colors,
+        googleMaps,
+        map,
+        position: { lat: store.latitude, lng: store.longitude },
+        title: store.name,
+        pinColor: store.hasRecruitingGroupBuyActivity ? colors.accent : colors.textSecondary,
+        pinVisible: store.hasRecruitingGroupBuyActivity,
+        cupPin: store.hasRecruitingGroupBuyActivity,
+        labelText: store.name,
+        labelActive: store.hasRecruitingGroupBuyActivity,
+        onPress: () => focusStore(store)
+      });
+      marker.setLabelHidden(labelsHiddenRef.current);
+      markersByStoreIdRef.current.set(store.id, marker);
+      nextMarkers.push(marker);
+    });
+
+    markersRef.current = nextMarkers;
+
+    return () => {
+      nextMarkers.forEach((marker) => marker.setMap(null));
+      if (markersRef.current === nextMarkers) {
+        markersRef.current = [];
+        markersByStoreIdRef.current.clear();
+      }
+    };
+  }, [locationName, mapReady, visibleMapStores, userMapCenter, colors]);
+
+  useEffect(() => {
+    markersByStoreIdRef.current.forEach((marker, storeId) => {
+      marker.setSelected(storeId === selectedStoreId);
+    });
+  }, [selectedStoreId, mapReady, visibleMapStores]);
+
+  useEffect(() => {
+    const mapElement = mapElementRef.current;
+    const map = mapInstanceRef.current;
+    const googleMaps = googleMapsRef.current;
+    if (!mapReady || !mapElement || !map || !googleMaps) return undefined;
+
+    const refreshMapSize = () => {
+      googleMaps.event.trigger(map, "resize");
+      map.setCenter(map.getCenter() || userMapCenter);
+    };
+
+    const frameId = window.requestAnimationFrame(refreshMapSize);
+    const timeoutId = window.setTimeout(refreshMapSize, 250);
+    const resizeObserver = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(refreshMapSize)
+      : null;
+
+    resizeObserver?.observe(mapElement);
+    window.addEventListener("resize", refreshMapSize);
+
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      window.clearTimeout(timeoutId);
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", refreshMapSize);
+    };
+  }, [mapReady, userMapCenter]);
+
+  const focusStore = (store) => {
+    setSelectedStoreId(store.id);
+    const nextPosition = { lat: store.latitude, lng: store.longitude };
+    mapInstanceRef.current?.panTo(nextPosition);
+    mapInstanceRef.current?.setZoom(Math.max(mapInstanceRef.current?.getZoom() ?? mapDefaults.zoom, 17));
+  };
+
+  const openSelectedStore = () => {
+    if (!selectedStore) return;
+    const destination = getStoreMapDestination(selectedStore);
+    navigation.push(destination.name, destination.params);
+  };
+
+  return (
+    <View style={styles.screen}>
+      <div ref={mapElementRef} style={styles.map} />
+
+      {!mapReady && !mapError ? (
+        <Card compact style={styles.mapStatus}>
+          <Text style={styles.loadingText}>Google Maps 載入中...</Text>
+        </Card>
+      ) : null}
+
+      {mapError ? (
+        <View style={styles.mapStatus}>
+          <Notice tone="danger" message={mapError} />
+        </View>
+      ) : null}
+
+      {/* 控制項與門市卡片共用底部直欄，因此卡片變高時會把控制項往上推，避免遮住它們。
+         box-none 讓使用者仍可在這些元素周圍拖曳地圖。 */}
+      <View style={styles.overlay}>
+        <View style={styles.controls}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={openFilterPanel}
+            style={({ pressed }) => [styles.filterButton, pressed && styles.pressed]}
+          >
+            <MapFilterGlyph />
+            <Text maxFontSizeMultiplier={maxFontSizeMultiplier} style={styles.filterButtonText}>篩選</Text>
+          </Pressable>
+
+          {mapReady ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="回到目前位置"
+              onPress={recenterOnUser}
+              style={({ pressed }) => [styles.recenterButton, pressed && styles.pressed]}
+            >
+              <Ionicons name="locate" size={24} color={colors.accentInk} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        {selectedStore ? (
+          <Card compact style={styles.storeCard}>
+            <View style={styles.storeInfo}>
+              <Text style={styles.storeName}>{selectedStore.name}</Text>
+              <Text style={styles.storeMeta} numberOfLines={1}>{selectedStore.address || "地址未提供"}</Text>
+              <MapStoreProgress active={selectedStore.hasRecruitingGroupBuyActivity} progressText={selectedStore.progressText} />
+            </View>
+            <PrimaryButton
+              label={selectedStore.joinableGroupBuyActivities.length > 1
+                ? "活動列表"
+                : selectedStore.hasRecruitingGroupBuyActivity ? "查看活動" : "查看菜單"}
+              onPress={openSelectedStore}
+            />
+          </Card>
+        ) : null}
+      </View>
+
+      <ActivityFilterPanel
+        visible={filterPanelVisible}
+        filters={filters}
+        onApply={applyFilters}
+        onClose={closeFilterPanel}
+        hasLocation={hasRealLocation}
+      />
+    </View>
+  );
+}
+
+function loadGoogleMaps(apiKey) {
+  if (window.google?.maps?.Map) {
+    return Promise.resolve(window.google.maps);
+  }
+
+  if (window.__drinkGroupBuyGoogleMapsPromise) {
+    return window.__drinkGroupBuyGoogleMapsPromise;
+  }
+
+  window.__drinkGroupBuyGoogleMapsPromise = new Promise((resolve, reject) => {
+    const callbackName = `drinkGroupBuyGoogleMapsLoaded_${Date.now()}`;
+    const timeoutId = window.setTimeout(() => {
+      delete window[callbackName];
+      reject(new Error("Google Maps 載入逾時，請確認 Maps JavaScript API、Billing、API key 網域限制。"));
+    }, 7000);
+
+    window[callbackName] = () => {
+      window.clearTimeout(timeoutId);
+      delete window[callbackName];
+      if (window.google?.maps) {
+        resolve(window.google.maps);
+      } else {
+        reject(new Error("Google Maps script 已回應，但 window.google.maps 不存在。"));
+      }
+    };
+
+    const script = document.createElement("script");
+    const params = new URLSearchParams({
+      key: apiKey,
+      callback: callbackName,
+      v: "weekly"
+    });
+    script.src = `https://maps.googleapis.com/maps/api/js?${params.toString()}`;
+    script.async = true;
+    script.defer = true;
+    script.onerror = () => {
+      window.clearTimeout(timeoutId);
+      delete window[callbackName];
+      reject(new Error("Google Maps script 載入失敗，可能是網路、API key 或網站限制問題。"));
+    };
+    document.head.appendChild(script);
+  }).catch((error) => {
+    window.__drinkGroupBuyGoogleMapsPromise = null;
+    throw error;
+  });
+
+  return window.__drinkGroupBuyGoogleMapsPromise;
+}
+
+function createUserLocationOverlayMarker({ colors, googleMaps, map, position, title }) {
+  class UserLocationOverlayMarker extends googleMaps.OverlayView {
+    constructor() {
+      super();
+      this.position = new googleMaps.LatLng(position.lat, position.lng);
+      this.element = null;
+    }
+
+    onAdd() {
+      const root = document.createElement("div");
+      root.title = title;
+      root.style.position = "absolute";
+      root.style.width = "28px";
+      root.style.height = "28px";
+      root.style.transform = "translate(-50%, -50%)";
+      root.style.pointerEvents = "none";
+
+      const halo = document.createElement("div");
+      halo.style.position = "absolute";
+      halo.style.inset = "0";
+      halo.style.borderRadius = "50%";
+      halo.style.background = colors.accent;
+      halo.style.opacity = "0.18";
+
+      const core = document.createElement("div");
+      core.style.position = "absolute";
+      core.style.left = "6px";
+      core.style.top = "6px";
+      core.style.width = "16px";
+      core.style.height = "16px";
+      core.style.boxSizing = "border-box";
+      core.style.borderRadius = "50%";
+      core.style.border = `${sizes.stroke}px solid ${colors.locationRing}`;
+      core.style.background = colors.accent;
+
+      root.append(halo, core);
+      this.element = root;
+      this.getPanes().overlayMouseTarget.appendChild(root);
+    }
+
+    draw() {
+      if (!this.element) return;
+      const point = this.getProjection().fromLatLngToDivPixel(this.position);
+      if (!point) return;
+      this.element.style.left = `${point.x}px`;
+      this.element.style.top = `${point.y}px`;
+    }
+
+    onRemove() {
+      this.element?.remove();
+      this.element = null;
+    }
+  }
+
+  const marker = new UserLocationOverlayMarker();
+  marker.setMap(map);
+  return marker;
+}
+
+// 根元素放在指定座標上，圖釘從該點向上延伸。
+// 圖釘和名稱標籤可點按，點按地圖其他位置會關閉已選取的門市卡片。
+function createStoreOverlayMarker({ colors, googleMaps, map, position, title, pinColor, pinVisible = true, cupPin = false, labelText = "", labelActive = false, onPress }) {
+  class StoreOverlayMarker extends googleMaps.OverlayView {
+    constructor() {
+      super();
+      this.position = new googleMaps.LatLng(position.lat, position.lng);
+      this.title = title;
+      this.pinColor = pinColor;
+      this.pinVisible = pinVisible;
+      this.cupPin = cupPin;
+      this.labelText = labelText;
+      this.labelActive = labelActive;
+      this.labelHidden = false;
+      this.selected = false;
+      this.onPress = onPress;
+      this.element = null;
+      this.pinElement = null;
+      this.pinShapeElement = null;
+      this.labelElement = null;
+      this.labelDotElement = null;
+      this.labelTextElement = null;
+    }
+
+    onAdd() {
+      const root = document.createElement("div");
+      root.style.position = "absolute";
+      root.style.width = "0";
+      root.style.height = "0";
+      root.style.pointerEvents = "none";
+
+      const pin = document.createElement("button");
+      pin.type = "button";
+      pin.title = this.title;
+      pin.style.position = "absolute";
+      pin.style.left = `${-(this.cupPin ? CUP_PIN_WIDTH : PIN_WIDTH) / 2}px`;
+      pin.style.bottom = "0";
+      pin.style.width = `${this.cupPin ? CUP_PIN_WIDTH : PIN_WIDTH}px`;
+      pin.style.height = `${this.cupPin ? CUP_PIN_HEIGHT : PIN_HEIGHT}px`;
+      pin.style.border = "0";
+      pin.style.background = "transparent";
+      pin.style.padding = "0";
+      pin.style.cursor = this.onPress ? "pointer" : "default";
+      pin.style.transformOrigin = "center bottom";
+      pin.style.transition = "transform 160ms ease-out";
+      // 不可互動的圖釘（顧客自己的位置）不得攔截從該處開始拖曳地圖的手勢。
+      pin.style.pointerEvents = this.onPress ? "auto" : "none";
+
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", this.cupPin ? "0 0 28 40" : "0 0 24 34");
+      svg.setAttribute("width", String(this.cupPin ? CUP_PIN_WIDTH : PIN_WIDTH));
+      svg.setAttribute("height", String(this.cupPin ? CUP_PIN_HEIGHT : PIN_HEIGHT));
+      svg.style.display = "block";
+      let pinShape = null;
+      if (this.cupPin) {
+        const outline = document.createElementNS(SVG_NS, "path");
+        outline.setAttribute("d", "M14 1C6.8 1 1 6.8 1 14c0 9 13 25 13 25s13-16 13-25C27 6.8 21.2 1 14 1Z");
+        outline.setAttribute("fill", colors.page);
+        outline.setAttribute("stroke", colors.accent);
+        outline.setAttribute("stroke-width", String(sizes.stroke));
+        const cup = document.createElementNS(SVG_NS, "path");
+        cup.setAttribute("d", "M10 14h8l-1 11h-6l-1-11Z");
+        cup.setAttribute("fill", colors.accent);
+        const highlight = document.createElementNS(SVG_NS, "rect");
+        highlight.setAttribute("x", "13");
+        highlight.setAttribute("y", "18");
+        highlight.setAttribute("width", "4");
+        highlight.setAttribute("height", "5");
+        highlight.setAttribute("rx", "1");
+        highlight.setAttribute("fill", colors.page);
+        const lid = document.createElementNS(SVG_NS, "path");
+        lid.setAttribute("d", "M9 13h10m-4-2 1-5h3");
+        lid.setAttribute("fill", "none");
+        lid.setAttribute("stroke", colors.accent);
+        lid.setAttribute("stroke-width", String(sizes.stroke));
+        lid.setAttribute("stroke-linecap", "round");
+        svg.append(outline, cup, highlight, lid);
+      } else {
+        pinShape = document.createElementNS(SVG_NS, "path");
+        pinShape.setAttribute("d", "M12 .5C5.6.5.5 5.6.5 12c0 8.6 11.5 21.5 11.5 21.5S23.5 20.6 23.5 12C23.5 5.6 18.4.5 12 .5z");
+        pinShape.setAttribute("stroke", "rgba(0,0,0,0.28)");
+        pinShape.setAttribute("stroke-width", "1");
+        const pinHole = document.createElementNS(SVG_NS, "circle");
+        pinHole.setAttribute("cx", "12");
+        pinHole.setAttribute("cy", "12");
+        pinHole.setAttribute("r", "4.5");
+        pinHole.setAttribute("fill", "rgba(0,0,0,0.32)");
+        svg.append(pinShape, pinHole);
+      }
+      pin.appendChild(svg);
+
+      if (this.onPress) {
+        pin.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          this.onPress();
+        });
+      }
+
+      const label = document.createElement("button");
+      label.type = "button";
+      label.title = this.title;
+      label.style.position = "absolute";
+      label.style.top = this.pinVisible ? `${spacing.s4}px` : `${-(typeScale.label.lineHeight / 2 + spacing.s4)}px`;
+      label.style.left = "0";
+      label.style.transform = "translateX(-50%)";
+      label.style.maxWidth = "220px";
+      label.style.boxSizing = "border-box";
+      label.style.display = "flex";
+      label.style.alignItems = "center";
+      label.style.gap = `${spacing.s4}px`;
+      label.style.borderRadius = `${radii.pill}px`;
+      label.style.background = colors.page;
+      label.style.color = colors.text;
+      label.style.padding = `${spacing.s4}px ${spacing.s8}px`;
+      label.style.border = "0";
+      label.style.fontFamily = "inherit";
+      label.style.cursor = "pointer";
+      label.style.pointerEvents = "auto";
+      label.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.onPress?.();
+      });
+
+      const labelDot = document.createElement("span");
+      labelDot.style.flex = "none";
+      labelDot.style.boxSizing = "border-box";
+      labelDot.style.width = `${spacing.s12}px`;
+      labelDot.style.height = `${spacing.s12}px`;
+      labelDot.style.borderRadius = `${radii.pill}px`;
+      labelDot.style.border = `${sizes.stroke}px solid ${this.labelActive ? colors.progress : colors.textSecondary}`;
+
+      const labelTextNode = document.createElement("span");
+      labelTextNode.style.minWidth = "0";
+      labelTextNode.style.fontSize = `${typeScale.label.fontSize}px`;
+      labelTextNode.style.fontWeight = typeScale.label.fontWeight;
+      labelTextNode.style.lineHeight = `${typeScale.label.lineHeight}px`;
+      labelTextNode.style.whiteSpace = "nowrap";
+      labelTextNode.style.overflow = "hidden";
+      labelTextNode.style.textOverflow = "ellipsis";
+
+      label.append(labelDot, labelTextNode);
+      if (this.pinVisible) root.appendChild(pin);
+      root.appendChild(label);
+
+      this.element = root;
+      this.pinShapeElement = pinShape;
+      this.pinElement = pin;
+      this.labelElement = label;
+      this.labelDotElement = labelDot;
+      this.labelTextElement = labelTextNode;
+      this.render();
+      this.getPanes().overlayMouseTarget.appendChild(root);
+    }
+
+    draw() {
+      if (!this.element) return;
+      const point = this.getProjection().fromLatLngToDivPixel(this.position);
+      if (!point) return;
+      this.element.style.left = `${point.x}px`;
+      this.element.style.top = `${point.y}px`;
+    }
+
+    onRemove() {
+      this.element?.remove();
+      this.element = null;
+    }
+
+    setLabelHidden(hidden) {
+      this.labelHidden = hidden;
+      if (this.labelElement) this.labelElement.style.visibility = hidden ? "hidden" : "visible";
+    }
+
+    setSelected(selected) {
+      this.selected = selected;
+      this.render();
+    }
+
+    update(nextValues) {
+      Object.assign(this, nextValues);
+      this.render();
+    }
+
+    render() {
+      if (!this.element || !this.labelElement) return;
+      this.pinElement.title = this.title;
+      this.pinElement.style.transform = this.cupPin && this.selected ? "scale(1.18)" : "scale(1)";
+      this.element.style.zIndex = this.selected ? "2" : "1";
+      this.pinShapeElement?.setAttribute("fill", this.pinColor);
+      this.labelElement.style.display = this.labelText ? "flex" : "none";
+      this.labelElement.style.visibility = this.labelHidden ? "hidden" : "visible";
+      this.labelDotElement.style.borderColor = this.labelActive ? colors.progress : colors.textSecondary;
+      this.labelDotElement.style.background = this.labelActive ? colors.progress : colors.page;
+      this.labelTextElement.textContent = this.labelText;
+    }
+  }
+
+  const marker = new StoreOverlayMarker();
+  marker.setMap(map);
+  return marker;
+}
+
+const makeStyles = (colors) => StyleSheet.create({
+  screen: {
+    flex: 1,
+    overflow: "hidden",
+    backgroundColor: colors.recess
+  },
+  map: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: colors.recess
+  },
+  // 載入或錯誤卡片浮在略低於上緣的位置。
+  mapStatus: {
+    position: "absolute",
+    left: spacing.s16,
+    right: spacing.s16,
+    top: spacing.s32 * 4
+  },
+  loadingText: {
+    ...typeScale.bodyDense,
+    color: colors.textSecondary
+  },
+  // 底部位移讓地圖的來源標示列在控制項和卡片下方保持可見。
+  overlay: {
+    position: "absolute",
+    left: spacing.s16,
+    right: spacing.s16,
+    bottom: spacing.s32 + spacing.s12,
+    gap: spacing.s12,
+    pointerEvents: "box-none"
+  },
+  // column-reverse 讓重新置中按鈕在篩選按鈕上方，原始碼順序仍為先篩選再重新置中，螢幕閱讀器會依此順序朗讀。
+  controls: {
+    alignSelf: "flex-end",
+    alignItems: "flex-end",
+    flexDirection: "column-reverse",
+    gap: spacing.s12,
+    pointerEvents: "box-none"
+  },
+  filterButton: {
+    minWidth: sizes.tap,
+    minHeight: sizes.tap,
+    flexDirection: "row",
+    gap: spacing.s8,
+    borderRadius: radii.pill,
+    borderWidth: sizes.stroke,
+    borderColor: colors.accent,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.page,
+    paddingHorizontal: spacing.s16
+  },
+  filterButtonText: {
+    ...typeScale.button,
+    color: colors.accentInk
+  },
+  pressed: {
+    opacity: 0.8
+  },
+  recenterButton: {
+    minWidth: sizes.tap,
+    minHeight: sizes.tap,
+    borderRadius: radii.pill,
+    borderWidth: sizes.stroke,
+    borderColor: colors.accent,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.page
+  },
+  storeCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s12
+  },
+  storeInfo: {
+    flex: 1,
+    minWidth: 0,
+    gap: spacing.s4
+  },
+  storeName: {
+    ...typeScale.button,
+    color: colors.text
+  },
+  storeMeta: {
+    ...typeScale.caption,
+    color: colors.textSecondary
+  }
+});
